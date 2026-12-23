@@ -342,7 +342,7 @@ jobs:
                   if (LIVE.isEmpty()) return;
                   MatrixStack ms = ctx.matrices();
                   Vec3d cam = ctx.worldState().cameraRenderState.pos;
-                  float partial = MinecraftClient.getInstance().getDeltaTracker().getGameTimeDeltaPartialTick(false);
+                  float partial = MinecraftClient.getInstance().getRenderTickCounter().getTickProgress(false);
                   // pass gelap dulu (inti black hole), lalu pass cahaya (aditif)
                   for (int pass = 0; pass < 2; pass++) {
                       VertexConsumer vc = ctx.consumers().getBuffer(pass == 0 ? RenderLayers.debugQuads() : RenderLayers.lightning());
@@ -505,13 +505,11 @@ jobs:
               }
 
               /** Pita melengkung di bidang XZ. taper = ujung meruncing (bulan sabit). */
-              private static void arc(Matrix4f m, VertexConsumer vc, float in, float out, float a0, float a1,
-                                      int rgb, int alphaIn, int alphaOut, boolean taper) {
+              private static void arc(Matrix4f m, VertexConsumer vc, float in, float out, float a0, float a1, int rgb, int alphaIn, int alphaOut, boolean taper) {
                   arc(m, vc, in, out, a0, a1, rgb, alphaIn, alphaOut, taper, 64);
               }
 
-              private static void arc(Matrix4f m, VertexConsumer vc, float in, float out, float a0, float a1,
-                                      int rgb, int alphaIn, int alphaOut, boolean taper, int n) {
+              private static void arc(Matrix4f m, VertexConsumer vc, float in, float out, float a0, float a1, int rgb, int alphaIn, int alphaOut, boolean taper, int n) {
                   for (int i = 0; i < n; i++) {
                       float u = i / (float) n, v = (i + 1) / (float) n;
                       float a = a0 + (a1 - a0) * u, b = a0 + (a1 - a0) * v;
@@ -568,8 +566,7 @@ jobs:
               }
 
               /** Titik 1 dan 4 memakai alphaIn, titik 2 dan 3 alphaOut. Digambar dua sisi. */
-              private static void quad(Matrix4f m, VertexConsumer vc, float x1, float y1, float z1, float x2, float y2, float z2,
-                                       float x3, float y3, float z3, float x4, float y4, float z4, int rgb, int in, int out) {
+              private static void quad(Matrix4f m, VertexConsumer vc, float x1, float y1, float z1, float x2, float y2, float z2, float x3, float y3, float z3, float x4, float y4, float z4, int rgb, int in, int out) {
                   int r = rgb >> 16 & 255, g = rgb >> 8 & 255, b = rgb & 255;
                   vc.vertex(m, x1, y1, z1).color(r, g, b, in);
                   vc.vertex(m, x2, y2, z2).color(r, g, b, out);
