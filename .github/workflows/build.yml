@@ -1,0 +1,1056 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 21 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: 9.2.1 }
+      - name: buka project.zip
+        run: unzip -o project.zip
+      - name: pasang gradle.properties
+        run: |
+          mkdir -p .
+          cat > gradle.properties <<'ISIFILE'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+
+          minecraft_version=1.21.11
+          yarn_mappings=1.21.11+build.4
+          loader_version=0.18.4
+          fabric_version=0.141.3+1.21.11
+          geckolib_version=5.4.5
+
+          mod_version=0.3.0
+          maven_group=com.voidscythe
+          archives_base_name=voidscythe
+          ISIFILE
+      - name: pasang VoidScythe.java
+        run: |
+          mkdir -p src/main/java/com/voidscythe
+          cat > src/main/java/com/voidscythe/VoidScythe.java <<'ISIFILE'
+          package com.voidscythe;
+
+          import com.voidscythe.combat.Combat;
+          import com.voidscythe.combat.NewSkills;
+          import com.voidscythe.net.CastPayload;
+          import com.voidscythe.combat.Ultimate;
+          import com.voidscythe.net.ActionPayload;
+          import com.voidscythe.net.FxPayload;
+          import com.voidscythe.net.ParticlePayload;
+          import com.voidscythe.net.StatePayload;
+          import com.voidscythe.registry.ModItems;
+          import com.voidscythe.registry.ModSounds;
+          import com.voidscythe.state.VoidState;
+          import com.voidscythe.state.VoidStates;
+          import com.voidscythe.vfx.Fx;
+          import com.voidscythe.vfx.Tasks;
+          import net.fabricmc.api.ModInitializer;
+          import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+          import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+          import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
+          import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
+          import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+          import net.minecraft.particle.ParticleTypes;
+          import net.minecraft.server.MinecraftServer;
+          import net.minecraft.server.network.ServerPlayerEntity;
+          import net.minecraft.server.world.ServerWorld;
+          import net.minecraft.util.math.Vec3d;
+          import org.slf4j.Logger;
+          import org.slf4j.LoggerFactory;
+
+          public class VoidScythe implements ModInitializer {
+              public static final String MOD_ID = "voidscythe";
+              public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
+
+              @Override
+              public void onInitialize() {
+                  ModSounds.init();
+                  ModItems.init();
+
+                  PayloadTypeRegistry.playC2S().register(ActionPayload.ID, ActionPayload.CODEC);
+                  PayloadTypeRegistry.playS2C().register(StatePayload.ID, StatePayload.CODEC);
+                  PayloadTypeRegistry.playS2C().register(FxPayload.ID, FxPayload.CODEC);
+                  PayloadTypeRegistry.playS2C().register(ParticlePayload.ID, ParticlePayload.CODEC);
+                  ServerPlayNetworking.registerGlobalReceiver(ActionPayload.ID,
+                          (payload, context) -> Combat.onAction(context.player(), payload.action()));
+
+                  PayloadTypeRegistry.playC2S().register(CastPayload.ID, CastPayload.CODEC);
+                  ServerPlayNetworking.registerGlobalReceiver(CastPayload.ID,
+                          (payload, context) -> NewSkills.cast(context.player(), payload.skill()));
+                  ServerTickEvents.END_SERVER_TICK.register(server -> NewSkills.tick());
+                  ServerLifecycleEvents.SERVER_STOPPED.register(server -> NewSkills.clear());
+
+                  ServerTickEvents.END_SERVER_TICK.register(this::tick);
+                  // Bersihkan item Awakened yang tersisa (mis. server crash saat Ultimate aktif)
+                  ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
+                      ServerPlayerEntity p = handler.getPlayer();
+                      VoidState s = VoidStates.peek(p);
+                      if (s == null || s.ultTimer < 0) Ultimate.swap(p, false);
+                  });
+                  ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
+                      ServerPlayerEntity p = handler.getPlayer();
+                      VoidState s = VoidStates.peek(p);
+                      if (s != null && s.ultTimer >= 0) Ultimate.end(p, s, false);
+                  });
+                  ServerLifecycleEvents.SERVER_STOPPED.register(server -> { VoidStates.clear(); Tasks.clear(); Fx.clearQueue(); });
+                  LOGGER.info("Void Scythe loaded.");
+              }
+
+              private void tick(MinecraftServer server) {
+                  long now = server.getTicks();
+                  Tasks.tickAll();
+                  for (ServerPlayerEntity p : server.getPlayerManager().getPlayerList()) tickPlayer(p, now);
+                  Fx.flush(server);   // kirim semua partikel tick ini sebagai paket custom
+              }
+
+              private void tickPlayer(ServerPlayerEntity p, long now) {
+                  VoidState s = VoidStates.get(p);
+                  ServerWorld w = Fx.world(p);
+                  Vec3d pos = Fx.pos(p);
+                  boolean holding = Combat.holding(p);
+
+                  if (s.ultTimer >= 0 && !p.isAlive()) Ultimate.end(p, s, false);
+                  else if (s.ultTimer >= 0) Ultimate.tick(p, s);
+                  else if (now % 20 == 0 && Ultimate.hasAwakenedStack(p)) Ultimate.swap(p, false);
+
+                  if (holding != s.wasHolding) {
+                      Fx.sound(w, pos, holding ? ModSounds.EQUIP : ModSounds.UNEQUIP, 0.8f, 1.0f);
+                      s.wasHolding = holding;
+                  }
+                  if (holding && p.isAlive()) {
+                      if (now % 140 == 0) Fx.sound(w, pos, ModSounds.IDLE, 0.35f, 1.0f);
+                      if (now % 4 == 0) {                         // partikel kecil mengorbit senjata + aura gelap
+                          Vec3d h = Fx.handPos(p).add(0, 0.5, 0);
+                          double a = now * 0.35;
+                          int n = s.awakened() ? 5 : 3;
+                          for (int i = 0; i < n; i++) {
+                              double aa = a + i * (Math.PI * 2 / n);
+                              Fx.dust(w, h.add(Math.cos(aa) * 0.55, Math.sin(aa * 0.7) * 0.9, Math.sin(aa) * 0.55), i == 0 ? Fx.LIGHT : Fx.PURPLE, 0.7f);
+                          }
+                          if (now % 8 == 0) Fx.part(w, ParticleTypes.END_ROD, h, 1, 0.35, 0.01);
+                          if (now % 6 == 0) Fx.part(w, ParticleTypes.SOUL_FIRE_FLAME, pos.add(0, 0.1, 0), 2, 0.45, 0.03);
+                          if (s.awakened() && now % 4 == 0) Fx.part(w, ParticleTypes.SOUL_FIRE_FLAME, pos.add(0, 0.2, 0), 2, 0.4, 0.02);
+                          if (now % 12 == 0) Fx.dust(w, pos.add(w.random.nextDouble() - 0.5, 0.1, w.random.nextDouble() - 0.5), Fx.BLACK, 1.6f);
+                      }
+                  }
+                  if (now % 20 == 0 && s.ultTimer < 0 && s.energy < VoidState.MAX_ENERGY) s.gain(1);  // regen pasif
+
+                  if (s.dirty || now % 10 == 0) {
+                      s.dirty = false;
+                      int mode = s.ultTimer < 0 ? 0 : (s.awakened() ? 2 : 1);
+                      int ultLeft = s.awakened() ? Ultimate.ACTIVE_END - s.ultTimer : -1;
+                      int skillLeft = (int) Math.max(0, s.skillReadyTick - now);
+                      ServerPlayNetworking.send(p, new StatePayload(s.energy, ultLeft, skillLeft, s.skillMax, mode));
+                  }
+              }
+          }
+          ISIFILE
+      - name: pasang MeshVfx.java
+        run: |
+          mkdir -p src/main/java/com/voidscythe/client
+          cat > src/main/java/com/voidscythe/client/MeshVfx.java <<'ISIFILE'
+          package com.voidscythe.client;
+
+          import java.util.ArrayList;
+          import java.util.List;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+          import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderContext;
+          import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderEvents;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.option.Perspective;
+          import net.minecraft.client.render.RenderLayers;
+          import net.minecraft.client.render.VertexConsumer;
+          import net.minecraft.client.sound.SoundInstance;
+          import net.minecraft.client.util.math.MatrixStack;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.util.Identifier;
+          import net.minecraft.util.math.Vec3d;
+          import org.joml.Matrix4f;
+
+          /** VFX mesh bercahaya, dipicu oleh suara skill dari mod Void Scythe. */
+          public final class MeshVfx {
+              enum Kind { SLASH, BIG_SLASH, PULSE, HOLE, GALAXY, BLAST, CRACK, PORTAL, STREAK, AURA, SHARDS }
+
+              static final class Fx {
+                  final Kind kind; final Vec3d pos; final float yaw, size, tilt; final int life; int age;
+                  /** Diikuti (aura) dan tujuan goresan (streak). */
+                  net.minecraft.entity.Entity follow; Vec3d to;
+                  Fx(Kind k, Vec3d p, float yaw, float size, float tilt, int life) {
+                      kind = k; pos = p; this.yaw = yaw; this.size = size; this.tilt = tilt; this.life = life;
+                  }
+              }
+
+              private static final List<Fx> LIVE = new ArrayList<>();
+              /** Umur efek layar (tick); -1 = mati. */
+              private static int impact = -1;
+              /** Urutan ultimate: -1 = tidak aktif. */
+              private static int ult = -1;
+              private static PlayerEntity caster;
+              /** Ultimate baru: umur urutan, pusat, arah hadap, dan kamera sebelumnya. */
+              private static int nova = -1;
+              private static Vec3d novaAt;
+              private static float novaYaw;
+              private static Perspective before;
+
+              public static void init() {
+                  ClientLifecycleEvents.CLIENT_STARTED.register(mc ->
+                          mc.getSoundManager().registerListener((sound, soundSet, range) -> onSound(sound)));
+                  ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+                      if (mc.world == null) { LIVE.clear(); impact = -1; ult = -1; caster = null; nova = -1; restoreCamera(mc); }
+                      else if (!mc.isPaused()) {
+                          LIVE.removeIf(f -> ++f.age >= f.life);
+                          if (impact >= 0 && ++impact > 16) impact = -1;
+                          tickUlt(mc);
+                          tickNova(mc);
+                      }
+                  });
+                  WorldRenderEvents.BEFORE_TRANSLUCENT.register(MeshVfx::render);
+                  HudElementRegistry.addLast(Identifier.of("voidscythe", "impact"), (gg, delta) -> screen(gg));
+              }
+
+              private static void onSound(SoundInstance s) {
+                  var id = s.getId();
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  if (!id.getNamespace().equals("voidscythe") || mc.world == null) return;
+                  Vec3d p = new Vec3d(s.getX(), s.getY(), s.getZ());
+                  PlayerEntity near = null;
+                  for (PlayerEntity pl : mc.world.getPlayers())
+                      if (near == null || pl.getEntityPos().squaredDistanceTo(p) < near.getEntityPos().squaredDistanceTo(p)) near = pl;
+                  float yaw = near == null ? 0 : near.getYaw();
+                  switch (id.getPath()) {
+                      case "attack_1" -> add(Kind.SLASH, p.add(0, 1, 0), yaw, 3f, 0.25f, 8);
+                      case "attack_2" -> add(Kind.SLASH, p.add(0, 1, 0), yaw, 3f, -0.35f, 8);
+                      case "attack_3" -> add(Kind.SLASH, p.add(0, 1, 0), yaw, 3.6f, 1.35f, 10);
+                      case "heavy" -> add(Kind.BIG_SLASH, p.add(0, 1, 0), yaw, 5f, 0.6f, 14);
+                      case "skill" -> add(Kind.BIG_SLASH, p.add(0, 2, 0), yaw, 8f, 1.05f, 18);
+                      case "projectile", "equip", "unequip" -> add(Kind.PULSE, p.add(0, 0.1, 0), yaw, 2.5f, 0, 12);
+                      case "impact" -> add(Kind.CRACK, p.add(0, 1, 0), yaw, 3f, 0, 14);
+                      case "portal" -> {
+                          if (s.getPitch() < 0.8f) add(Kind.HOLE, p.add(0, 1.5, 0), yaw, 3.5f, 0.25f, 80);
+                          else add(Kind.PULSE, p.add(0, 0.1, 0), yaw, 5f, 0, 20);
+                      }
+                      case "ult_charge" -> {
+                          add(Kind.GALAXY, p.add(0, 2.5, 0), yaw, 4f, 0.3f, 42);
+                          if (near != null) { caster = near; ult = 0; }
+                      }
+                      case "ult_explosion" -> {
+                          add(Kind.BLAST, p, yaw, 10f, 0, 30);
+                          add(Kind.CRACK, p.add(0, 2, 0), yaw, 9f, 0, 24);
+                          if (mc.player != null && mc.player.getEntityPos().squaredDistanceTo(p) < 900) impact = 0;
+                      }
+                      case "rift" -> {
+                          double a = Math.toRadians(yaw);
+                          for (int i = 1; i <= 4; i++) {
+                              Vec3d at = p.add(-Math.sin(a) * i * 2, 1.2, Math.cos(a) * i * 2);
+                              add(Kind.SLASH, at, yaw, 2f + i * 0.5f, i % 2 == 0 ? 0.8f : -0.8f, 8 + i * 2);
+                              add(Kind.CRACK, at.add(0, -1.1, 0), yaw, 1.5f, 0, 12 + i * 2);
+                          }
+                      }
+                      case "nova_start" -> {
+                          nova = 0; novaAt = p; novaYaw = yaw;
+                          add(Kind.GALAXY, p, yaw, 6f, 0.35f, 68);
+                          if (near == mc.player && mc.player != null) {
+                              if (before == null) before = mc.options.getPerspective();
+                              mc.options.setPerspective(Perspective.THIRD_PERSON_BACK);
+                          }
+                      }
+                      case "nova_end" -> {
+                          add(Kind.BLAST, p, yaw, 13f, 0, 34);
+                          add(Kind.CRACK, p, yaw, 11f, 0, 30);
+                          add(Kind.SHARDS, p, yaw, 9f, 0, 36);
+                          if (mc.player != null && mc.player.getEntityPos().squaredDistanceTo(p) < 900) impact = 0;
+                      }
+                      default -> { }
+                  }
+              }
+
+              private static void tickNova(MinecraftClient mc) {
+                  if (nova < 0) return;
+                  nova++;
+                  if (nova == 60) add(Kind.HOLE, novaAt, novaYaw, 6f, 0.22f, 80);
+                  if (nova > 60 && nova < 140 && nova % 16 == 0) add(Kind.PULSE, novaAt.add(0, -2.8, 0), novaYaw, 9f, 0, 16);
+                  if (nova > 170) { nova = -1; restoreCamera(mc); }
+              }
+
+              private static void restoreCamera(MinecraftClient mc) {
+                  if (before != null) mc.options.setPerspective(before);
+                  before = null;
+              }
+
+              private static void tickUlt(MinecraftClient mc) {
+                  if (ult < 0 || caster == null) return;
+                  ult++;
+                  float yaw = caster.getYaw();
+                  double a = Math.toRadians(yaw);
+                  Vec3d feet = caster.getEntityPos(), body = feet.add(0, 1, 0);
+                  Vec3d gate = feet.add(Math.sin(a) * 3.6, 1.7, -Math.cos(a) * 3.6);
+                  if (ult == 40) add(Kind.PORTAL, gate, yaw, 3f, 0, 70);
+                  if (ult == 48) streak(body, gate);
+                  if (ult >= 50 && ult < 70) caster.setInvisible(true);
+                  if (ult == 68) streak(gate, body);
+                  if (ult == 70) {
+                      caster.setInvisible(false);
+                      add(Kind.PULSE, feet.add(0, 0.1, 0), yaw, 7f, 0, 20);
+                      add(Kind.CRACK, body, yaw, 5f, 0, 18);
+                      Fx aura = add(Kind.AURA, feet, yaw, 1f, 0, 360);
+                      if (aura != null) aura.follow = caster;
+                      if (caster == mc.player) impact = 0;
+                  }
+                  if (ult > 110) ult = -1;
+              }
+
+              private static void streak(Vec3d from, Vec3d to) {
+                  Fx f = add(Kind.STREAK, from, 0, 1f, 0, 14);
+                  if (f != null) f.to = to;
+              }
+
+              /** Dipakai CameraMixin: {yaw, pitch, x, y, z, jarak} atau null. */
+              public static float[] camera() {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  if (nova >= 0 && before != null && mc.player != null) {
+                      float partial = mc.getRenderTickCounter().getTickProgress(false);
+                      float k = Math.min(1f, (nova + partial) / 150f);
+                      // kamera mundur dan bergeser pelan, menatap ke arah black hole
+                      Vec3d at = mc.player.getLerpedPos(partial).add(0, 2.5, 0).lerp(novaAt, 0.3);
+                      return new float[] { novaYaw - 35 + 70 * k, 4f, (float) at.x, (float) at.y, (float) at.z, 8 + 5 * k };
+                  }
+                  if (ult < 0 || ult > 106 || caster == null || caster != mc.player) return null;
+                  float partial = mc.getRenderTickCounter().getTickProgress(false), t = ult + partial;
+                  float off, pitch, dist;
+                  if (t < 40) { float k = t / 40; off = 130 + 50 * k; pitch = 8 + 10 * k; dist = 3 + 2.5f * k; }
+                  else if (t < 70) { float k = (t - 40) / 30; off = 180 - 30 * k; pitch = 12; dist = 5.5f + 2 * k; }
+                  else { float k = Math.min(1, (t - 70) / 36); k = k * k * (3 - 2 * k); off = 150 + 210 * k; pitch = 4 + 14 * k; dist = 2.5f + 4 * k; }
+                  Vec3d at = caster.getLerpedPos(partial).add(0, 1.3, 0);
+                  return new float[] { caster.getYaw() + off, pitch, (float) at.x, (float) at.y, (float) at.z, dist };
+              }
+
+              private static Fx add(Kind k, Vec3d p, float yaw, float size, float tilt, int life) {
+                  if (LIVE.size() >= 24) return null;
+                  Fx f = new Fx(k, p, yaw, size, tilt, life);
+                  LIVE.add(f);
+                  return f;
+              }
+
+              private static void render(WorldRenderContext ctx) {
+                  if (LIVE.isEmpty()) return;
+                  MatrixStack ms = ctx.matrices();
+                  Vec3d cam = ctx.worldState().cameraRenderState.pos;
+                  float partial = MinecraftClient.getInstance().getDeltaTracker().getGameTimeDeltaPartialTick(false);
+                  // pass gelap dulu (inti black hole), lalu pass cahaya (aditif)
+                  for (int pass = 0; pass < 2; pass++) {
+                      VertexConsumer vc = ctx.consumers().getBuffer(pass == 0 ? RenderLayers.debugQuads() : RenderLayers.lightning());
+                      for (Fx f : LIVE) {
+                          if (pass == 0 && f.kind != Kind.HOLE && f.kind != Kind.PORTAL) continue;
+                          ms.push();
+                          Vec3d at = f.follow != null ? f.follow.getLerpedPos(partial) : f.pos;
+                          ms.translate(at.x - cam.x, at.y - cam.y, at.z - cam.z);
+                          Matrix4f m = new Matrix4f(ms.peek().getPositionMatrix()).rotateY((float) Math.toRadians(-f.yaw));
+                          float t = Math.min(1f, (f.age + partial) / f.life);
+                          if (pass == 0) core(m, vc, f, t); else glow(m, vc, f, t);
+                          ms.pop();
+                      }
+                  }
+              }
+
+              private static float grow(Fx f, float t) {
+                  return f.size * Math.min(1f, t * 5) * (t > 0.85f ? (1 - t) / 0.15f : 1);
+              }
+
+              private static void core(Matrix4f m, VertexConsumer vc, Fx f, float t) {
+                  float r = grow(f, t) * (f.kind == Kind.PORTAL ? 0.95f : 0.35f);
+                  if (f.kind == Kind.PORTAL) {
+                      arc(new Matrix4f(m).rotateX(1.5708f), vc, 0, r, 0, 6.2832f, 0x05000A, 245, 245, false);
+                      return;
+                  }
+                  // tiga cakram saling tegak lurus = bola gelap dari semua arah
+                  for (int i = 0; i < 3; i++) {
+                      Matrix4f d = new Matrix4f(m);
+                      if (i == 1) d.rotateX(1.5708f);
+                      if (i == 2) d.rotateZ(1.5708f);
+                      arc(d, vc, 0, r, 0, 6.2832f, 0x05000A, 255, 255, false);
+                  }
+              }
+
+              private static void glow(Matrix4f m, VertexConsumer vc, Fx f, float t) {
+                  float fade = 1 - t * t;
+                  switch (f.kind) {
+                      case SLASH, BIG_SLASH -> {
+                          m.rotateZ(f.tilt);
+                          float head = -0.6f + 4.4f * (1 - (1 - t) * (1 - t));
+                          float tail = Math.max(-0.6f, head - 2.6f);
+                          float r = f.size * (0.85f + 0.25f * t);
+                          // sudut PI/2 = depan pemain (+Z)
+                          arc(m, vc, r * 0.55f, r, tail, head, 0x5A14A8, 0, (int) (200 * fade), true);
+                          arc(m, vc, r * 0.78f, r, tail, head, 0x9B30FF, 0, (int) (255 * fade), true);
+                          arc(m, vc, r * 0.93f, r * 1.02f, tail, head, 0xF0DCFF, 0, (int) (255 * fade), true);
+                          arc(m, vc, r * 0.4f, r * 1.3f, tail, head, 0x7020E0, 0, (int) (70 * fade), true);
+                          for (int i = 0; i < 60; i++) {
+                              float a = tail + (head - tail) * ((i * 0.618034f) % 1f);
+                              float d = r * (0.95f + ((i * 0.3819f) % 1f) * 0.45f + t * 0.3f);
+                              arc(m, vc, d, d + 0.05f, a, a + 0.06f, 0xF0DCFF, (int) (255 * fade), 0, true, 2);
+                          }
+                          if (f.kind == Kind.BIG_SLASH) arc(m, vc, r * 1.08f, r * 1.2f, tail, head, 0xC040FF, 0, (int) (150 * fade), true);
+                      }
+                      case PULSE -> {
+                          float r = f.size * (1 - (1 - t) * (1 - t));
+                          ring(m, vc, r, 0.5f, 0x9B30FF, (int) (230 * fade));
+                          ring(m, vc, r * 0.7f, 0.15f, 0xF0DCFF, (int) (255 * fade));
+                          for (int i = 0; i < 40; i++) spark(m, vc, cos(i * 2.4f) * r, t * 2 * ((i * 0.618f) % 1f), sin(i * 2.4f) * r, 0.4f, 0xE0B0FF, (int) (255 * fade));
+                      }
+                      case PORTAL -> {
+                          float r = grow(f, t), time = f.age;
+                          Matrix4f d = new Matrix4f(m).rotateX(1.5708f);
+                          ring(d, vc, r, r * 0.07f, 0xFFF0FF, 255);
+                          ring(d, vc, r * 1.12f, r * 0.3f, 0x9B30FF, 120);
+                          for (int i = 0; i < 40; i++) {
+                              float k = (i * 0.618034f) % 1f, in = r * (0.15f + k * 0.8f), a = time * (0.5f - k * 0.3f) + i * 2.4f;
+                              arc(d, vc, in, in + r * 0.05f, a, a + 1.8f, i % 3 == 0 ? 0xE0B0FF : 0x7020E0, 0, 190, true, 24);
+                          }
+                          for (int i = 0; i < 10; i++) spike(d, vc, i + f.age / 3, r, r * 1.5f, 0.05f, 0xC060FF, 220);
+                      }
+                      case STREAK -> {
+                          Vec3d v = f.to.subtract(f.pos);
+                          for (int i = 0; i < 60; i++) {
+                              float k = Math.min(1f, Math.max(0f, t * 1.8f - (i % 20) * 0.04f)), w = sin(k * 3.1416f) * 0.6f;
+                              spark(m, vc, (float) v.x * k + cos(i * 2.4f) * w, (float) v.y * k + sin(i * 2.4f) * w,
+                                      (float) v.z * k, 0.5f, i % 4 == 0 ? 0xFFFFFF : 0x9B30FF, (int) (255 * fade));
+                          }
+                      }
+                      case SHARDS -> {
+                          float d = f.size * (1 - (1 - t) * (1 - t));
+                          for (int i = 0; i < 70; i++) {
+                              float y = 1 - i / 35f, h = (float) Math.sqrt(Math.max(0, 1 - y * y)), an = i * 2.39996f;
+                              float k = 0.4f + (i * 0.618034f) % 1f, sz = 0.7f * (1 - t) * k, spin = f.age * 0.3f + i;
+                              float x = cos(an) * h * d * k, z = sin(an) * h * d * k, py = y * d * k * 0.6f;
+                              float ux = cos(spin) * sz, uy = sin(spin) * sz;
+                              quad(m, vc, x - ux, py - uy, z, x + uy, py - ux, z + uy, x + ux, py + uy, z, x - uy, py + ux, z - uy,
+                                      i % 3 == 0 ? 0x80B0FF : 0x8030E0, (int) (230 * fade), (int) (90 * fade));
+                          }
+                      }
+                      case AURA -> {
+                          float time = f.age, a = Math.min(1f, (f.life - f.age) / 20f);
+                          for (int i = 0; i < 90; i++) {
+                              float k = ((i * 0.618034f) + time * 0.045f) % 1f, an = i * 2.4f + time * 0.12f;
+                              float r = 0.75f * (1 - k * 0.6f);
+                              spark(m, vc, cos(an) * r, k * 2.6f, sin(an) * r, 0.25f + 0.3f * (1 - k),
+                                      i % 7 == 0 ? 0xF0DCFF : i % 2 == 0 ? 0x9B30FF : 0x5A14A8, (int) (220 * (1 - k) * a));
+                          }
+                          ring(m, vc, 1.1f + sin(time * 0.3f) * 0.12f, 0.15f, 0x9B30FF, (int) (170 * a));
+                      }
+                      case HOLE, GALAXY -> {
+                          float r = grow(f, t), time = f.age;
+                          m.rotateX(f.tilt);
+                          // bintang: 700 goresan yang berputar di 4 lengan spiral
+                          for (int i = 0; i < 700; i++) {
+                              float k = (i * 0.618034f) % 1f;
+                              float d = r * (0.42f + k * 0.95f);
+                              float a = (i % 4) * 1.5708f + k * 4.2f + time * (0.32f - k * 0.2f) + sin(i * 12.9f) * 0.35f;
+                              int col = i % 9 == 0 ? 0xFFFFFF : k < 0.35f ? 0xE0B0FF : k < 0.7f ? 0x9B30FF : 0x3A4AE0;
+                              arc(m, vc, d, d + r * 0.012f, a, a + 0.07f + (1 - k) * 0.12f, col, (int) (240 * (1 - k * 0.6f)), 0, true, 3);
+                          }
+                          // piringan: pita tipis bertumpuk
+                          for (int i = 0; i < 14; i++) {
+                              float d = r * (0.4f + i * 0.045f), a = time * (0.45f - i * 0.02f) + i * 2.4f;
+                              arc(m, vc, d, d + r * 0.035f, a, a + 4f, i < 4 ? 0xF0DCFF : i < 9 ? 0xB040FF : 0x5020C0, 0, 170 - i * 9, true, 48);
+                          }
+                          ring(m, vc, r * 0.4f, r * 0.06f, 0xFFF0FF, 255);
+                          ring(m, vc, r * 0.5f, r * 0.2f, 0x9B30FF, 90);
+                          if (f.kind == Kind.HOLE) {
+                              Matrix4f halo = new Matrix4f(m).rotateX(1.5708f - f.tilt);
+                              ring(halo, vc, r * 0.43f, r * 0.07f, 0xFFE0FF, 240);
+                              ring(halo, vc, r * 0.58f, r * 0.18f, 0x9B30FF, 120);
+                          }
+                      }
+                      case BLAST -> {
+                          float r = f.size * (1 - (1 - t) * (1 - t) * (1 - t));
+                          int a = (int) (255 * fade);
+                          ring(m, vc, r, 1.6f, 0xE0B0FF, a);
+                          for (int i = 0; i < 4; i++) {
+                              Matrix4f d = new Matrix4f(m).rotateY(i * 0.7854f).rotateX(1.5708f);
+                              ring(d, vc, r * 0.7f, 0.5f, 0x9B30FF, a);
+                          }
+                          for (int i = 0; i < 200; i++) {
+                              float y = 1 - i / 100f, h = (float) Math.sqrt(1 - y * y), an = i * 2.39996f;
+                              spark(m, vc, cos(an) * h * r, y * r * 0.7f, sin(an) * h * r, 0.6f, 0xE0B0FF, a);
+                          }
+                          for (int i = 0; i < 24; i++) spike(m, vc, i, r * 0.3f, r * 1.5f, 0.18f, 0xFFFFFF, a);
+                      }
+                      case CRACK -> {
+                          Matrix4f up = new Matrix4f(m).rotateX(1.5708f);
+                          float len = f.size * Math.min(1f, t * 4);
+                          for (int i = 0; i < 11; i++) {
+                              float x = 0, z = 0, a = i * 0.5712f;
+                              for (int j = 1; j <= 5; j++) {
+                                  float an = a + sin(i * 7f + j * 3f) * 0.55f;
+                                  float nx = x + cos(an) * len / 5, nz = z + sin(an) * len / 5;
+                                  line(up, vc, x, z, nx, nz, 0.22f * (6 - j) / 5, 0x9B30FF, (int) (150 * fade));
+                                  line(up, vc, x, z, nx, nz, 0.06f * (6 - j) / 5, 0xFFFFFF, (int) (255 * fade));
+                                  x = nx; z = nz;
+                              }
+                          }
+                      }
+                  }
+              }
+
+              private static void ring(Matrix4f m, VertexConsumer vc, float r, float w, int rgb, int a) {
+                  arc(m, vc, Math.max(0, r - w), r, 0, 6.2832f, rgb, 0, a, false);
+                  arc(m, vc, r, r + w * 0.4f, 0, 6.2832f, rgb, a, 0, false);
+              }
+
+              /** Pita melengkung di bidang XZ. taper = ujung meruncing (bulan sabit). */
+              private static void arc(Matrix4f m, VertexConsumer vc, float in, float out, float a0, float a1,
+                                      int rgb, int alphaIn, int alphaOut, boolean taper) {
+                  arc(m, vc, in, out, a0, a1, rgb, alphaIn, alphaOut, taper, 64);
+              }
+
+              private static void arc(Matrix4f m, VertexConsumer vc, float in, float out, float a0, float a1,
+                                      int rgb, int alphaIn, int alphaOut, boolean taper, int n) {
+                  for (int i = 0; i < n; i++) {
+                      float u = i / (float) n, v = (i + 1) / (float) n;
+                      float a = a0 + (a1 - a0) * u, b = a0 + (a1 - a0) * v;
+                      float wa = taper ? (float) Math.sin(Math.PI * u) : 1, wb = taper ? (float) Math.sin(Math.PI * v) : 1;
+                      float ia = out - (out - in) * wa, ib = out - (out - in) * wb;
+                      quad(m, vc,
+                              cos(a) * ia, 0, sin(a) * ia, cos(a) * out, 0, sin(a) * out,
+                              cos(b) * out, 0, sin(b) * out, cos(b) * ib, 0, sin(b) * ib,
+                              rgb, alphaIn, alphaOut);
+                  }
+              }
+
+              /** Percikan tegak: dua bilah silang supaya terlihat dari semua arah. */
+              private static void spark(Matrix4f m, VertexConsumer vc, float x, float y, float z, float len, int rgb, int a) {
+                  float w = len * 0.09f;
+                  quad(m, vc, x - w, y, z, x, y + len, z, x, y + len, z, x + w, y, z, rgb, a, 0);
+                  quad(m, vc, x, y, z - w, x, y + len, z, x, y + len, z, x, y, z + w, rgb, a, 0);
+              }
+
+              private static void line(Matrix4f m, VertexConsumer vc, float x1, float z1, float x2, float z2, float w, int rgb, int a) {
+                  float dx = x2 - x1, dz = z2 - z1, l = (float) Math.hypot(dx, dz);
+                  if (l == 0) return;
+                  float sx = -dz / l * w, sz = dx / l * w;
+                  quad(m, vc, x1 - sx, 0, z1 - sz, x2 - sx, 0, z2 - sz, x2 + sx, 0, z2 + sz, x1 + sx, 0, z1 + sz, rgb, a, a);
+              }
+
+              /** Kilatan hitam-putih bergaris, lalu layar pecah. */
+              private static void screen(DrawContext gg) {
+                  if (impact < 0) return;
+                  int w = gg.getScaledWindowWidth(), h = gg.getScaledWindowHeight(), len = w + h;
+                  boolean frame = impact < 6, inverse = impact / 2 % 2 == 1;
+                  if (frame) gg.fill(0, 0, w, h, inverse ? 0xFF000000 : 0xFFFFFFFF);
+                  int n = frame ? 90 : 16;
+                  int color = frame ? (inverse ? 0xFFFFFFFF : 0xFF000000) : (Math.max(0, 200 - (impact - 6) * 20) << 24) | 0xE0C0FF;
+                  for (int i = 0; i < n; i++) {
+                      gg.getMatrices().pushMatrix();
+                      gg.getMatrices().translate(w / 2f, h / 2f);
+                      gg.getMatrices().rotate(i * 6.2832f / n + sin(i * 9f) * 0.1f);
+                      int from = frame ? h / 5 + (i * 37 % 60) : (impact - 6) * 12 + (i * 53 % 80);
+                      int thick = 1 + i % 4;
+                      gg.fill(from, 0, len, thick, color);
+                      gg.getMatrices().popMatrix();
+                  }
+              }
+
+              private static void spike(Matrix4f m, VertexConsumer vc, int i, float from, float to, float w, int rgb, int a) {
+                  float yaw = i * 2.39996f, y = (float) Math.sin(i * 4.1f) * 0.8f;
+                  float dx = cos(yaw) * (1 - Math.abs(y) * 0.5f), dz = sin(yaw) * (1 - Math.abs(y) * 0.5f);
+                  float sx = -sin(yaw) * w, sz = cos(yaw) * w;
+                  quad(m, vc,
+                          dx * from - sx, y * from, dz * from - sz, dx * to, y * to, dz * to,
+                          dx * to, y * to, dz * to, dx * from + sx, y * from, dz * from + sz,
+                          rgb, a, 0);
+              }
+
+              /** Titik 1 dan 4 memakai alphaIn, titik 2 dan 3 alphaOut. Digambar dua sisi. */
+              private static void quad(Matrix4f m, VertexConsumer vc, float x1, float y1, float z1, float x2, float y2, float z2,
+                                       float x3, float y3, float z3, float x4, float y4, float z4, int rgb, int in, int out) {
+                  int r = rgb >> 16 & 255, g = rgb >> 8 & 255, b = rgb & 255;
+                  vc.vertex(m, x1, y1, z1).color(r, g, b, in);
+                  vc.vertex(m, x2, y2, z2).color(r, g, b, out);
+                  vc.vertex(m, x3, y3, z3).color(r, g, b, out);
+                  vc.vertex(m, x4, y4, z4).color(r, g, b, in);
+                  vc.vertex(m, x4, y4, z4).color(r, g, b, in);
+                  vc.vertex(m, x3, y3, z3).color(r, g, b, out);
+                  vc.vertex(m, x2, y2, z2).color(r, g, b, out);
+                  vc.vertex(m, x1, y1, z1).color(r, g, b, in);
+              }
+
+              private static float cos(float a) { return (float) Math.cos(a); }
+              private static float sin(float a) { return (float) Math.sin(a); }
+          }
+          ISIFILE
+      - name: pasang VoidScytheClient.java
+        run: |
+          mkdir -p src/main/java/com/voidscythe/client
+          cat > src/main/java/com/voidscythe/client/VoidScytheClient.java <<'ISIFILE'
+          package com.voidscythe.client;
+
+          import com.voidscythe.VoidScythe;
+          import com.voidscythe.item.VoidScytheItem;
+          import com.voidscythe.net.ActionPayload;
+          import com.voidscythe.net.FxPayload;
+          import com.voidscythe.net.ParticlePayload;
+          import com.voidscythe.net.StatePayload;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+          import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+          import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
+          import net.fabricmc.fabric.api.event.client.player.ClientPreAttackCallback;
+          import net.minecraft.util.Identifier;
+
+          public class VoidScytheClient implements ClientModInitializer {
+              @Override
+              public void onInitializeClient() {
+                  MeshVfx.init();
+                  // Klik kiri / Shift+klik kiri dengan scythe di tangan -> kirim ke server, serangan vanilla dibatalkan.
+                  // clickCount == 0 = tombol ditahan (mining) -> dibatalkan tanpa kirim; klik di udara pun tertangkap.
+                  ClientPreAttackCallback.EVENT.register((client, player, clickCount) -> {
+                      if (client.currentScreen != null) return false;
+                      if (!(player.getMainHandStack().getItem() instanceof VoidScytheItem)) return false;
+                      if (clickCount > 0) ClientPlayNetworking.send(new ActionPayload(player.isSneaking() ? 1 : 0));
+                      return true;
+                  });
+
+                  ClientPlayNetworking.registerGlobalReceiver(StatePayload.ID, (payload, context) -> {
+                      ClientState.energy = payload.energy();
+                      ClientState.ultLeft = payload.ultLeft();
+                      ClientState.skillLeft = payload.skillLeft();
+                      ClientState.skillMax = payload.skillMax();
+                      ClientState.mode = payload.mode();
+                  });
+
+                  ClientPlayNetworking.registerGlobalReceiver(FxPayload.ID, (payload, context) -> ClientFx.handle(payload));
+                  ClientPlayNetworking.registerGlobalReceiver(ParticlePayload.ID, (payload, context) -> ClientParticles.handle(payload));
+                  ClientTickEvents.END_CLIENT_TICK.register(ClientFx::tick);
+
+                  HudElementRegistry.attachElementAfter(VanillaHudElements.HOTBAR,
+                          Identifier.of(VoidScythe.MOD_ID, "void_hud"), VoidHud::render);
+              }
+          }
+          ISIFILE
+      - name: pasang NewSkills.java
+        run: |
+          mkdir -p src/main/java/com/voidscythe/combat
+          cat > src/main/java/com/voidscythe/combat/NewSkills.java <<'ISIFILE'
+          package com.voidscythe.combat;
+
+          import com.voidscythe.VoidScythe;
+          import com.voidscythe.item.VoidScytheItem;
+          import java.util.HashMap;
+          import java.util.HashSet;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.Set;
+          import java.util.UUID;
+          import net.minecraft.entity.LivingEntity;
+          import net.minecraft.network.packet.s2c.play.EntityVelocityUpdateS2CPacket;
+          import net.minecraft.server.network.ServerPlayerEntity;
+          import net.minecraft.server.world.ServerWorld;
+          import net.minecraft.sound.SoundCategory;
+          import net.minecraft.sound.SoundEvent;
+          import net.minecraft.util.Identifier;
+          import net.minecraft.util.math.Box;
+          import net.minecraft.util.math.Vec3d;
+
+          /** Skill baru: Void Rift (basic) dan Singularity Collapse (ultimate). */
+          public final class NewSkills {
+              private static final class Nova {
+                  final ServerPlayerEntity owner; final ServerWorld world; final Vec3d at; int age;
+                  Nova(ServerPlayerEntity p, ServerWorld w, Vec3d v) { owner = p; world = w; at = v; }
+              }
+
+              private static final Map<UUID, Nova> NOVAS = new HashMap<>();
+              private static final Map<String, Long> READY = new HashMap<>();
+
+              public static void clear() { NOVAS.clear(); READY.clear(); }
+              public static void tick() { NOVAS.values().removeIf(NewSkills::step); }
+
+              public static void cast(ServerPlayerEntity p, int skill) {
+                  if (!p.isAlive() || p.isSpectator() || !(p.getMainHandStack().getItem() instanceof VoidScytheItem)) return;
+                  ServerWorld w = (ServerWorld) p.getEntityWorld();
+                  long now = w.getServer().getTicks();
+                  String key = p.getUuid() + ":" + skill;
+                  if (now < READY.getOrDefault(key, 0L)) return;
+                  READY.put(key, now + (skill == 0 ? 80 : 800));
+                  Vec3d look = p.getRotationVec(1f);
+                  Vec3d fwd = new Vec3d(look.x, 0, look.z).normalize();
+                  Vec3d pos = new Vec3d(p.getX(), p.getY(), p.getZ());
+                  if (skill == 0) {
+                      sound(w, pos, "rift");
+                      Set<LivingEntity> hit = new HashSet<>();
+                      for (int i = 1; i <= 4; i++) hit.addAll(near(w, p, pos.add(fwd.multiply(i * 2)), 2.5));
+                      for (LivingEntity e : hit) e.damage(w, w.getDamageSources().playerAttack(p), 10f);
+                  } else {
+                      Vec3d at = pos.add(fwd.multiply(9)).add(0, 3, 0);
+                      NOVAS.put(p.getUuid(), new Nova(p, w, at));
+                      sound(w, at, "nova_start");
+                  }
+              }
+
+              private static boolean step(Nova n) {
+                  n.age++;
+                  if (n.age > 60 && n.age < 140) {
+                      for (LivingEntity e : near(n.world, n.owner, n.at, 10)) {
+                          Vec3d d = n.at.subtract(e.getX(), e.getY(), e.getZ());
+                          e.addVelocity(d.normalize().multiply(0.16));
+                          if (e instanceof ServerPlayerEntity sp) sp.networkHandler.sendPacket(new EntityVelocityUpdateS2CPacket(sp));
+                      }
+                  }
+                  if (n.age < 140) return false;
+                  sound(n.world, n.at, "nova_end");
+                  for (LivingEntity e : near(n.world, n.owner, n.at, 11))
+                      e.damage(n.world, n.world.getDamageSources().playerAttack(n.owner), 40f);
+                  return true;
+              }
+
+              private static List<LivingEntity> near(ServerWorld w, ServerPlayerEntity owner, Vec3d at, double r) {
+                  return w.getEntitiesByClass(LivingEntity.class, new Box(at, at).expand(r), e -> e != owner && e.isAlive());
+              }
+
+              private static void sound(ServerWorld w, Vec3d p, String name) {
+                  SoundEvent s = SoundEvent.of(Identifier.of(VoidScythe.MOD_ID, name));
+                  w.playSound(null, p.x, p.y, p.z, s, SoundCategory.PLAYERS, 3f, 1f);
+              }
+
+              private NewSkills() {}
+          }
+          ISIFILE
+      - name: pasang VoidScytheItem.java
+        run: |
+          mkdir -p src/main/java/com/voidscythe/item
+          cat > src/main/java/com/voidscythe/item/VoidScytheItem.java <<'ISIFILE'
+          package com.voidscythe.item;
+
+          import software.bernie.geckolib.animatable.GeoItem;
+          import software.bernie.geckolib.animatable.client.GeoRenderProvider;
+          import software.bernie.geckolib.animatable.instance.AnimatableInstanceCache;
+          import software.bernie.geckolib.animatable.manager.AnimatableManager;
+          import software.bernie.geckolib.renderer.GeoItemRenderer;
+          import software.bernie.geckolib.util.GeckoLibUtil;
+          import com.google.common.base.Suppliers;
+          import com.voidscythe.combat.NewSkills;
+          import com.voidscythe.combat.Ultimate;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.item.Item;
+          import net.minecraft.server.network.ServerPlayerEntity;
+          import net.minecraft.util.ActionResult;
+          import net.minecraft.util.Hand;
+          import net.minecraft.world.World;
+
+          import java.util.function.Consumer;
+          import java.util.function.Supplier;
+
+          public class VoidScytheItem extends Item implements GeoItem {
+              private final AnimatableInstanceCache geoCache = GeckoLibUtil.createInstanceCache(this);
+              private final boolean awakened;
+
+              public VoidScytheItem(Settings settings, boolean awakened) {
+                  super(settings);
+                  this.awakened = awakened;
+              }
+
+              public boolean isAwakenedForm() { return awakened; }
+
+              /** Klik kanan = Ultimate (hanya Normal Mode). Dipanggil setelah interaksi blok vanilla, jadi peti/pintu tetap normal. */
+              @Override
+              public ActionResult use(World world, PlayerEntity user, Hand hand) {
+                  if (!world.isClient() && user instanceof ServerPlayerEntity sp) {
+                      // Shift + klik kanan = Void Rift, lari + klik kanan = Singularity Collapse
+                      if (sp.isSneaking()) { NewSkills.cast(sp, 0); return ActionResult.SUCCESS; }
+                      if (sp.isSprinting()) { NewSkills.cast(sp, 1); return ActionResult.SUCCESS; }
+                      if (!awakened && Ultimate.tryStart(sp)) return ActionResult.SUCCESS;
+                  }
+                  return ActionResult.PASS;
+              }
+
+              @Override
+              public void createGeoRenderer(Consumer<GeoRenderProvider> consumer) {
+                  consumer.accept(new GeoRenderProvider() {
+                      private final Supplier<GeoItemRenderer<VoidScytheItem>> renderer =
+                              Suppliers.memoize(() -> new GeoItemRenderer<>(VoidScytheItem.this));
+
+                      @Override
+                      public GeoItemRenderer<VoidScytheItem> getGeoItemRenderer() {
+                          return this.renderer.get();
+                      }
+                  });
+              }
+
+              @Override
+              public void registerControllers(AnimatableManager.ControllerRegistrar controllers) {
+                  // Dipasang lewat refleksi (VoidAnim) supaya perbedaan API GeckoLib tidak bisa menggagalkan build.
+                  VoidAnim.register(controllers, this, awakened);
+              }
+
+              @Override
+              public AnimatableInstanceCache getAnimatableInstanceCache() { return this.geoCache; }
+          }
+          ISIFILE
+      - name: pasang CameraMixin.java
+        run: |
+          mkdir -p src/main/java/com/voidscythe/mixin
+          cat > src/main/java/com/voidscythe/mixin/CameraMixin.java <<'ISIFILE'
+          package com.voidscythe.mixin;
+
+          import com.voidscythe.client.MeshVfx;
+          import net.minecraft.client.render.Camera;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.Shadow;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(Camera.class)
+          public abstract class CameraMixin {
+              @Shadow protected abstract void setRotation(float yaw, float pitch);
+              @Shadow protected abstract void setPos(double x, double y, double z);
+              @Shadow protected abstract void moveBy(float forward, float up, float left);
+
+              @Inject(method = "update", at = @At("TAIL"))
+              private void voidscythe$cinematic(CallbackInfo ci) {
+                  float[] c = MeshVfx.camera();
+                  if (c == null) return;
+                  setRotation(c[0], c[1]);
+                  setPos(c[2], c[3], c[4]);
+                  moveBy(-c[5], 0, 0);
+              }
+          }
+          ISIFILE
+      - name: pasang CastPayload.java
+        run: |
+          mkdir -p src/main/java/com/voidscythe/net
+          cat > src/main/java/com/voidscythe/net/CastPayload.java <<'ISIFILE'
+          package com.voidscythe.net;
+
+          import com.voidscythe.VoidScythe;
+          import net.minecraft.network.RegistryByteBuf;
+          import net.minecraft.network.codec.PacketCodec;
+          import net.minecraft.network.codec.PacketCodecs;
+          import net.minecraft.network.packet.CustomPayload;
+          import net.minecraft.util.Identifier;
+
+          /** Client -> Server: 0 = Void Rift, 1 = Singularity Collapse. */
+          public record CastPayload(int skill) implements CustomPayload {
+              public static final Id<CastPayload> ID = new Id<>(Identifier.of(VoidScythe.MOD_ID, "cast"));
+              public static final PacketCodec<RegistryByteBuf, CastPayload> CODEC =
+                      PacketCodec.tuple(PacketCodecs.VAR_INT, CastPayload::skill, CastPayload::new);
+              @Override public Id<? extends CustomPayload> getId() { return ID; }
+          }
+          ISIFILE
+      - name: pasang en_us.json
+        run: |
+          mkdir -p src/main/resources/assets/voidscythe/lang
+          cat > src/main/resources/assets/voidscythe/lang/en_us.json <<'ISIFILE'
+          {
+           "item.voidscythe.void_scythe": "Void Scythe",
+           "item.voidscythe.void_scythe_awakened": "Void Scythe (Awakened)",
+           "subtitles.voidscythe.idle": "Void Scythe: idle",
+           "subtitles.voidscythe.equip": "Void Scythe: equip",
+           "subtitles.voidscythe.unequip": "Void Scythe: unequip",
+           "subtitles.voidscythe.attack_1": "Void Scythe: attack 1",
+           "subtitles.voidscythe.attack_2": "Void Scythe: attack 2",
+           "subtitles.voidscythe.attack_3": "Void Scythe: attack 3",
+           "subtitles.voidscythe.heavy": "Void Scythe: heavy",
+           "subtitles.voidscythe.skill": "Void Scythe: skill",
+           "subtitles.voidscythe.projectile": "Void Scythe: projectile",
+           "subtitles.voidscythe.impact": "Void Scythe: impact",
+           "subtitles.voidscythe.ult_charge": "Void Scythe: ult charge",
+           "subtitles.voidscythe.portal": "Void Scythe: portal",
+           "subtitles.voidscythe.awaken": "Void Scythe: awaken",
+           "subtitles.voidscythe.ult_explosion": "Void Scythe: ult explosion",
+           "key.voidscythe.rift": "Void Rift",
+           "key.voidscythe.nova": "Singularity Collapse",
+           "key.category.voidscythe.main": "Void Scythe"
+          }
+          ISIFILE
+      - name: pasang sounds.json
+        run: |
+          mkdir -p src/main/resources/assets/voidscythe
+          cat > src/main/resources/assets/voidscythe/sounds.json <<'ISIFILE'
+          {
+           "idle": {
+            "sounds": [
+             {
+              "name": "voidscythe:idle",
+              "stream": false
+             }
+            ],
+            "subtitle": "subtitles.voidscythe.idle"
+           },
+           "equip": {
+            "sounds": [
+             {
+              "name": "voidscythe:equip",
+              "stream": false
+             }
+            ],
+            "subtitle": "subtitles.voidscythe.equip"
+           },
+           "unequip": {
+            "sounds": [
+             {
+              "name": "voidscythe:unequip",
+              "stream": false
+             }
+            ],
+            "subtitle": "subtitles.voidscythe.unequip"
+           },
+           "attack_1": {
+            "sounds": [
+             {
+              "name": "voidscythe:attack_1",
+              "stream": false
+             }
+            ],
+            "subtitle": "subtitles.voidscythe.attack_1"
+           },
+           "attack_2": {
+            "sounds": [
+             {
+              "name": "voidscythe:attack_2",
+              "stream": false
+             }
+            ],
+            "subtitle": "subtitles.voidscythe.attack_2"
+           },
+           "attack_3": {
+            "sounds": [
+             {
+              "name": "voidscythe:attack_3",
+              "stream": false
+             }
+            ],
+            "subtitle": "subtitles.voidscythe.attack_3"
+           },
+           "heavy": {
+            "sounds": [
+             {
+              "name": "voidscythe:heavy",
+              "stream": false
+             }
+            ],
+            "subtitle": "subtitles.voidscythe.heavy"
+           },
+           "skill": {
+            "sounds": [
+             {
+              "name": "voidscythe:skill",
+              "stream": false
+             }
+            ],
+            "subtitle": "subtitles.voidscythe.skill"
+           },
+           "projectile": {
+            "sounds": [
+             {
+              "name": "voidscythe:projectile",
+              "stream": false
+             }
+            ],
+            "subtitle": "subtitles.voidscythe.projectile"
+           },
+           "impact": {
+            "sounds": [
+             {
+              "name": "voidscythe:impact",
+              "stream": false
+             }
+            ],
+            "subtitle": "subtitles.voidscythe.impact"
+           },
+           "ult_charge": {
+            "sounds": [
+             {
+              "name": "voidscythe:ult_charge",
+              "stream": false
+             }
+            ],
+            "subtitle": "subtitles.voidscythe.ult_charge"
+           },
+           "portal": {
+            "sounds": [
+             {
+              "name": "voidscythe:portal",
+              "stream": false
+             }
+            ],
+            "subtitle": "subtitles.voidscythe.portal"
+           },
+           "awaken": {
+            "sounds": [
+             {
+              "name": "voidscythe:awaken",
+              "stream": false
+             }
+            ],
+            "subtitle": "subtitles.voidscythe.awaken"
+           },
+           "ult_explosion": {
+            "sounds": [
+             {
+              "name": "voidscythe:ult_explosion",
+              "stream": false
+             }
+            ],
+            "subtitle": "subtitles.voidscythe.ult_explosion"
+           },
+           "rift": {
+            "sounds": [
+             "voidscythe:skill"
+            ]
+           },
+           "nova_start": {
+            "sounds": [
+             "voidscythe:ult_charge"
+            ]
+           },
+           "nova_end": {
+            "sounds": [
+             "voidscythe:ult_explosion"
+            ]
+           }
+          }
+          ISIFILE
+      - name: pasang fabric.mod.json
+        run: |
+          mkdir -p src/main/resources
+          cat > src/main/resources/fabric.mod.json <<'ISIFILE'
+          {
+            "schemaVersion": 1,
+            "id": "voidscythe",
+            "version": "${version}",
+            "name": "Void Scythe",
+            "description": "The Devourer of Dimensions - a legendary scythe.",
+            "authors": ["You"],
+            "license": "All-Rights-Reserved",
+            "environment": "*",
+            "mixins": ["voidscythe.mixins.json"],
+            "entrypoints": {
+              "main": ["com.voidscythe.VoidScythe"],
+              "client": ["com.voidscythe.client.VoidScytheClient"]
+            },
+            "depends": {
+              "fabricloader": ">=0.18.0",
+              "minecraft": "~1.21.11",
+              "java": ">=21",
+              "fabric-api": "*",
+              "geckolib": ">=5.4"
+            }
+          }
+          ISIFILE
+      - name: pasang voidscythe.mixins.json
+        run: |
+          mkdir -p src/main/resources
+          cat > src/main/resources/voidscythe.mixins.json <<'ISIFILE'
+          {"required":true,"package":"com.voidscythe.mixin","compatibilityLevel":"JAVA_21","client":["CameraMixin"],"injectors":{"defaultRequire":1}}
+          ISIFILE
+      - run: gradle build --stacktrace
+      - uses: actions/upload-artifact@v4
+        with: { name: voidscythe-jar, path: build/libs/*.jar }
